@@ -3,26 +3,27 @@ use std::time::Duration;
 
 use tracing::info;
 
-use weft::{agent, api, error, events, llm, queue, tools, worker};
 use weft::agent::{AgentConfig, AgentLoop};
 use weft::api::{router, AppState};
 use weft::events::EventStore;
+use weft::mcp;
 use weft::queue::Queue;
-use weft::tools::{Permission, Registry, Router, Tool};
+use weft::tools::{queue_tools, Permission, Registry, Router, Tool, ToolHandler};
 use weft::worker::WorkerPool;
+use weft::{agent, api, error, events, llm, queue, tools, worker};
 
 /// Built-in demo tool: harmless, useful for smoke tests and benchmarks.
 #[derive(Default)]
 struct Echo;
 
 #[async_trait::async_trait]
-impl tools::ToolHandler for Echo {
+impl ToolHandler for Echo {
     async fn call(&self, args: serde_json::Value) -> error::Result<serde_json::Value> {
         Ok(args)
     }
 }
 
-fn default_registry() -> Arc<Registry> {
+fn default_registry() -> Registry {
     let mut reg = Registry::new();
     reg.register(Tool {
         name: "echo".into(),
@@ -38,7 +39,7 @@ fn default_registry() -> Arc<Registry> {
         permission: Permission::Allow,
         timeout: Duration::from_secs(10),
     });
-    Arc::new(reg)
+    reg
 }
 
 #[tokio::main]
@@ -74,13 +75,18 @@ async fn main() -> anyhow::Result<()> {
 
     let recovered = {
         let q = Arc::clone(&queue);
-        tokio::task::spawn_blocking(move || q.recover_stale()).await?? 
+        tokio::task::spawn_blocking(move || q.recover_stale()).await??
     };
     if recovered > 0 {
         info!("recovered {recovered} stale task(s) whose lease expired; back to pending");
     }
 
-    let registry = default_registry();
+    // The registry is one surface for everything MCP clients and agent runs
+    // can touch: demo tools, queue operations, anything registered here.
+    let mut registry = default_registry();
+    queue_tools::register(Arc::clone(&queue), Arc::clone(&events), &mut registry);
+    let registry = Arc::new(registry);
+
     let tool_router = Arc::new(Router::new(Arc::clone(&registry)));
     let provider: Arc<dyn llm::LlmProvider> = Arc::new(llm::OpenAiProvider::new(
         endpoint,
@@ -88,7 +94,12 @@ async fn main() -> anyhow::Result<()> {
         api_key,
         registry.definitions(),
     ));
-    let agent = Arc::new(AgentLoop::new(provider, tool_router, AgentConfig::default(), Arc::clone(&events)));
+    let agent = Arc::new(AgentLoop::new(
+        provider,
+        Arc::clone(&tool_router),
+        AgentConfig::default(),
+        Arc::clone(&events),
+    ));
 
     let pool = WorkerPool::new(Arc::clone(&queue), agent, Arc::clone(&events), workers);
     for handle in pool.spawn() {
@@ -117,9 +128,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let state = AppState { queue, events };
-    let app = router(state);
+    let mcp_state = mcp::McpState {
+        tool_router: Arc::clone(&tool_router),
+        server_name: "weft".into(),
+        server_version: env!("CARGO_PKG_VERSION").into(),
+    };
+    let app = router(state).merge(mcp::router(mcp_state));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    info!("weft listening on {addr}");
+    info!("weft listening on {addr} (HTTP API + MCP at /mcp)");
     axum::serve(listener, app).await?;
     Ok(())
 }

@@ -1,3 +1,4 @@
+pub mod queue_tools;
 pub mod schema;
 
 use std::collections::HashMap;
@@ -105,6 +106,12 @@ impl Registry {
     pub fn definitions(&self) -> Vec<Value> {
         self.tools.values().map(|t| t.definition()).collect()
     }
+
+    /// Every registered tool, for surfaces that render tools their own way
+    /// (the MCP server, for one) instead of reusing the OpenAI shape.
+    pub fn all(&self) -> Vec<Arc<Tool>> {
+        self.tools.values().cloned().collect()
+    }
 }
 
 /// The strict tool router: lookup -> permission -> JSON parse -> schema
@@ -117,6 +124,11 @@ pub struct Router {
 impl Router {
     pub fn new(registry: Arc<Registry>) -> Self {
         Self { registry }
+    }
+
+    /// Every registered tool, in registry order.
+    pub fn tools(&self) -> Vec<Arc<Tool>> {
+        self.registry.all()
     }
 
     pub async fn route(&self, req: ToolCallRequest) -> Route {
